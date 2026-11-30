@@ -26,6 +26,8 @@ use hashbrown::HashSet;
 use rand::SeedableRng;
 use tracing::{Instrument, trace_span};
 
+pub mod snapshot;
+
 pub const BOUND_PERCENTILE: f32 = 0.8;
 
 const MIN_OPACITY: f32 = 1.0 / 255.0;
