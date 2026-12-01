@@ -144,6 +144,8 @@ pub struct SceneBatch {
     pub has_alpha: bool,
     pub alpha_mode: AlphaMode,
     pub camera: Camera,
+    /// RoomSplat: index of the view in the train scene (per-image exposure).
+    pub view_index: usize,
 }
 
 impl SceneBatch {

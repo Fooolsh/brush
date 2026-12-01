@@ -46,6 +46,9 @@ pub struct TrainerSnapshot {
     pub bounds_extent: [f32; 3],
     pub optim: Option<OptimSnapshot>,
     pub refine: Option<RefineSnapshot>,
+    /// RoomSplat (D32); absent in checkpoints written before exposure compensation.
+    #[serde(default)]
+    pub exposure: Option<super::exposure::ExposureSnapshot>,
 }
 
 async fn data<const D: usize>(t: &Tensor<D>) -> TensorData {
@@ -106,6 +109,10 @@ impl SplatTrainer {
             bounds_extent: self.bounds.extent.to_array(),
             optim,
             refine,
+            exposure: match &self.exposure {
+                Some(e) => Some(e.snapshot().await),
+                None => None,
+            },
         }
     }
 
@@ -150,5 +157,13 @@ impl SplatTrainer {
             vis_weight: Tensor::from_data(r.vis_weight, &opt_device),
             max_screen_size: Tensor::from_data(r.max_screen_size, &opt_device),
         });
+
+        // Exposure must be enabled (same view count) before restore to pick it up.
+        // Frozen (externally set) values win over the snapshot.
+        if let (Some(e), Some(snap)) = (self.exposure.as_mut(), snap.exposure)
+            && !e.is_frozen()
+        {
+            e.restore(snap, device);
+        }
     }
 }

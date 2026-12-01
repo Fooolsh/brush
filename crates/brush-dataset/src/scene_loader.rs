@@ -65,6 +65,17 @@ pub struct SceneLoader {
 
 impl SceneLoader {
     pub fn new(scene: &Scene, seed: u64, config: &LoadDatasetConfig) -> Self {
+        Self::new_weighted(scene, seed, config, None)
+    }
+
+    /// RoomSplat (design S8.4): `repeats[i]` = how many times view `i` appears
+    /// per shuffled epoch (e.g. 3 for refine-session images, 1 otherwise).
+    pub fn new_weighted(
+        scene: &Scene,
+        seed: u64,
+        config: &LoadDatasetConfig,
+        repeats: Option<Vec<u32>>,
+    ) -> Self {
         // Prefetch buffer: at most 4 batches ahead of the trainer.
         // Two tasks per actor share this buffer so one task's I/O can
         // overlap with the other's decode + GPU upload.
@@ -81,6 +92,14 @@ impl SceneLoader {
         const TASKS_PER_ACTOR: usize = 2;
 
         let views = scene.views.clone();
+        let order: Arc<Vec<usize>> = Arc::new(match repeats {
+            Some(r) if r.len() == views.len() => r
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &n)| std::iter::repeat_n(i, n.max(1) as usize))
+                .collect(),
+            _ => (0..views.len()).collect(),
+        });
         let cache = Arc::new(Mutex::new(BatchCache::new(
             views.len(),
             config.max_scene_batch_cache_size,
@@ -92,12 +111,13 @@ impl SceneLoader {
                 let actor = Actor::new(&format!("dataloader-{i}"));
                 for _ in 0..TASKS_PER_ACTOR {
                     let views = views.clone();
+                    let order = order.clone();
                     let cache = cache.clone();
                     let tx = tx.clone();
                     let task_seed = seed.wrapping_add(task_idx);
                     task_idx += 1;
                     actor
-                        .run(move || run_loader(views, cache, tx, task_seed))
+                        .run(move || run_loader(views, order, cache, tx, task_seed))
                         .detach();
                 }
                 actor
@@ -120,6 +140,7 @@ impl SceneLoader {
 
 async fn run_loader(
     views: Arc<Vec<crate::scene::SceneView>>,
+    order: Arc<Vec<usize>>,
     cache: Arc<Mutex<BatchCache>>,
     tx: mpsc::Sender<SceneBatch>,
     seed: u64,
@@ -129,7 +150,7 @@ async fn run_loader(
 
     loop {
         if shuffled.is_empty() {
-            shuffled = (0..views.len()).collect();
+            shuffled = order.as_ref().clone();
             shuffled.shuffle(&mut rng);
         }
         let index = shuffled.pop().expect("Need at least one view in dataset");
@@ -153,6 +174,7 @@ async fn run_loader(
                 has_alpha,
                 alpha_mode: view.image.alpha_mode(),
                 camera: view.camera,
+                view_index: index,
             };
 
             let mut cache = cache.lock().await;

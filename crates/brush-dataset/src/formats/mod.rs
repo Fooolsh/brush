@@ -185,21 +185,43 @@ fn opengl_c2w_to_pose(mut c2w: glam::Mat4) -> (glam::Vec3, glam::Quat) {
     (translation, rotation)
 }
 
-/// Split views into (train, eval) by selecting every `eval_split_every`-th view
-/// for eval. With `None`, every view is a train view.
+/// Split views into (train, eval): roughly one in `eval_split_every` views goes
+/// to eval. With `None`, every view is a train view.
+///
+/// RoomSplat: the pick is a stable hash of the image path rather than the
+/// index, so adding images (a refine session) doesn't reshuffle which views
+/// are held out and PSNR stays comparable across rounds. When the scene has
+/// 360 virtual pinholes (`pano_camera*`), only those are held out, so the few
+/// high-detail phone photos are never taken away from training.
 fn split_eval_every(
     views: Vec<SceneView>,
     eval_split_every: Option<usize>,
 ) -> (Vec<SceneView>, Vec<SceneView>) {
-    views.into_iter().enumerate().partition_map(|(i, v)| {
+    let has_pano = views
+        .iter()
+        .any(|v| v.image.path().to_string_lossy().contains("pano_camera"));
+    views.into_iter().partition_map(|v| {
+        let path = v.image.path().to_string_lossy().into_owned();
+        let candidate = !has_pano || path.contains("pano_camera");
         if let Some(split) = eval_split_every
-            && i % split == 0
+            && split > 0
+            && candidate
+            && fnv1a(&path) % split as u64 == 0
         {
             Either::Right(v)
         } else {
             Either::Left(v)
         }
     })
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 fn find_mask_path<'a>(vfs: &'a BrushVfs, path: &'a Path) -> Option<&'a Path> {

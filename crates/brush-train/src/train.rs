@@ -26,6 +26,7 @@ use hashbrown::HashSet;
 use rand::SeedableRng;
 use tracing::{Instrument, trace_span};
 
+pub mod exposure;
 pub mod snapshot;
 
 pub const BOUND_PERCENTILE: f32 = 0.8;
@@ -89,6 +90,12 @@ pub struct SplatTrainer {
     /// Mip-Splatting 3D filter. Empty disables it. The floor itself lives on
     /// the splats (recomputed at each refine), not here.
     view_cams: Vec<(glam::Vec3, f32)>,
+    /// RoomSplat (D32): per-view colour transforms; `None` = disabled.
+    exposure: Option<exposure::Exposure>,
+    /// RoomSplat (design S8.4): fine-tune focus. When set, growth only happens
+    /// for splats inside these world-space boxes, with the gradient threshold
+    /// scaled by the factor (< 1 = easier to densify).
+    focus: Option<(Vec<(glam::Vec3, glam::Vec3)>, f32)>,
     #[cfg(not(target_family = "wasm"))]
     lpips: Option<lpips::LpipsModel>,
 }
@@ -197,6 +204,8 @@ impl SplatTrainer {
             max_sh_degree: 0,
             rng: rand::rngs::StdRng::seed_from_u64(seed),
             view_cams: Vec::new(),
+            exposure: None,
+            focus: None,
             #[cfg(not(target_family = "wasm"))]
             lpips,
         }
@@ -213,8 +222,47 @@ impl SplatTrainer {
         self.view_cams = view_cams;
     }
 
+    /// RoomSplat (D32): learn a colour transform per train view. `fixed[i]`
+    /// keeps view `i` at the identity (reference colour). Learning starts
+    /// after `start_iter` steps so the splats first get roughly into place.
+    pub fn enable_exposure(&mut self, fixed: &[bool], start_iter: u32) {
+        self.exposure = Some(exposure::Exposure::new(fixed, start_iter));
+    }
+
+    /// RoomSplat (D32): use externally estimated per-view transforms (fitted
+    /// against SfM point colours) and keep them fixed. Call after `enable_exposure`.
+    pub fn set_exposure_values(&mut self, values: &[Option<[f32; 12]>]) {
+        if let Some(e) = &mut self.exposure {
+            e.set_frozen(values);
+        }
+    }
+
+    /// RoomSplat (design S8.4): restrict growth to `boxes` (weak areas) with a
+    /// relaxed threshold, and move the growth window to `[start, stop)` so a
+    /// fine-tune that resumes past the original `growth_stop_iter` can grow.
+    pub fn set_focus(&mut self, boxes: Vec<(glam::Vec3, glam::Vec3)>, threshold_scale: f32, start: u32, stop: u32) {
+        self.config.growth_start_iter = start;
+        self.config.growth_stop_iter = stop;
+        self.focus = Some((boxes, threshold_scale));
+    }
+
+    /// RoomSplat (design S8.4): extend training to `total` iterations (fine-tune),
+    /// keeping the LR schedule continuous from the current step.
+    pub fn extend_total_iters(&mut self, total: u32) {
+        self.config.total_train_iters = total;
+    }
+
+    /// Learned per-view transforms (`M - I` row-major, then offset), if enabled.
+    pub async fn exposure_values(&self) -> Option<Vec<[f32; 12]>> {
+        match &self.exposure {
+            Some(e) => Some(e.values().await),
+            None => None,
+        }
+    }
+
     pub async fn step(&mut self, batch: SceneBatch, splats: Splats) -> (Splats, TrainStepStats) {
         let mut splats = splats;
+        let view_index = batch.view_index;
 
         // Track max SH degree from the first splats we see.
         if self.step_count == 0 {
@@ -274,7 +322,17 @@ impl SplatTrainer {
                 .instrument(trace_span!("Forward"))
                 .await;
 
-            let pred_image = diff_out.img;
+            let step_count = self.step_count;
+            let pred_image = match &mut self.exposure {
+                Some(e) if e.is_frozen() && e.is_free(view_index) => e.apply(diff_out.img, view_index),
+                Some(e) if step_count > e.start_iter && e.is_free(view_index) => {
+                    // Closed-form fit against this photo, then render through it.
+                    let gt_rgb = brush_loss::unpack_gt_rgb(gt_packed.clone(), None);
+                    e.fit(view_index, diff_out.img.clone().inner(), gt_rgb).await;
+                    e.apply(diff_out.img, view_index)
+                }
+                _ => diff_out.img,
+            };
             let refine_weight_holder = diff_out.refine_weight_holder;
             let visible = diff_out.visible;
             let max_radius = diff_out.max_radius;
@@ -584,7 +642,33 @@ impl SplatTrainer {
 
         let pre_high_grad = split_inds.len();
         if iter >= self.config.growth_start_iter && iter < self.config.growth_stop_iter {
-            let above_threshold = refiner.above_threshold(self.config.growth_grad_threshold);
+            let above_threshold = match &self.focus {
+                Some((boxes, scale)) => {
+                    let means = splats.means();
+                    let n = means.dims()[0] as i32;
+                    let mut inside: Option<Tensor<1, Bool>> = None;
+                    for (lo, hi) in boxes {
+                        let lo_t = Tensor::<1>::from_floats([lo.x, lo.y, lo.z], &device).reshape([1, 3]);
+                        let hi_t = Tensor::<1>::from_floats([hi.x, hi.y, hi.z], &device).reshape([1, 3]);
+                        // Broadcast via arithmetic (comparisons need equal shapes).
+                        let m = (means.clone() - lo_t)
+                            .greater_equal_elem(0.0)
+                            .bool_and((hi_t - means.clone()).greater_equal_elem(0.0))
+                            .all_dim(1)
+                            .reshape([n]);
+                        inside = Some(match inside {
+                            Some(acc) => acc.bool_or(m),
+                            None => m,
+                        });
+                    }
+                    let thr = refiner.above_threshold(self.config.growth_grad_threshold * scale);
+                    match inside {
+                        Some(m) => thr.bool_and(m),
+                        None => thr,
+                    }
+                }
+                None => refiner.above_threshold(self.config.growth_grad_threshold),
+            };
 
             let threshold_count = above_threshold
                 .clone()
